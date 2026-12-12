@@ -95,6 +95,7 @@ class SpeedtestConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(schema, user_input),
+            description_placeholders={"example_url": "https://speedtest.example.com"},
             errors=errors,
         )
 

@@ -9,7 +9,7 @@
           "api_key": "API key"
         },
         "data_description": {
-          "url": "The base address of the speedtest page, for example https://speedtest.example.com",
+          "url": "The base address of the speedtest page, for example {example_url}",
           "api_key": "Starts with spt_. The test password of the web page does not work here."
         }
       },
