@@ -1,0 +1,21 @@
+{
+  "entity": {
+    "sensor": {
+      "download": { "default": "mdi:download" },
+      "upload": { "default": "mdi:upload" },
+      "ping": { "default": "mdi:timer-outline" },
+      "jitter": { "default": "mdi:pulse" },
+      "last_test": { "default": "mdi:clock-check-outline" },
+      "data_used": { "default": "mdi:database-arrow-down-outline" }
+    },
+    "binary_sensor": {
+      "test_available": {
+        "default": "mdi:check-network-outline",
+        "state": { "off": "mdi:close-network-outline" }
+      }
+    },
+    "button": {
+      "run_test": { "default": "mdi:speedometer" }
+    }
+  }
+}
