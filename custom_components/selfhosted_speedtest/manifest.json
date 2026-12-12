@@ -1,0 +1,12 @@
+{
+  "domain": "selfhosted_speedtest",
+  "name": "Self-hosted Speedtest",
+  "codeowners": ["@greatmastix"],
+  "config_flow": true,
+  "documentation": "https://github.com/greatmastix/mastix.dog-speedtest-HA",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/greatmastix/mastix.dog-speedtest-HA/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

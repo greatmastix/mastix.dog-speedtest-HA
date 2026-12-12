@@ -1,0 +1,94 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to your speedtest server",
+        "description": "Create an API key on your server's admin page (API keys). The key is shown only once.",
+        "data": {
+          "url": "Server URL",
+          "api_key": "API key"
+        },
+        "data_description": {
+          "url": "The base address of the speedtest page, for example {example_url}",
+          "api_key": "Starts with spt_. The test password of the web page does not work here."
+        }
+      },
+      "reauth_confirm": {
+        "title": "New API key",
+        "description": "The API key for {host} was refused, probably because it was deleted. Create a new one on the server's admin page.",
+        "data": {
+          "api_key": "API key"
+        }
+      },
+      "reconfigure": {
+        "title": "Change server or key",
+        "data": {
+          "url": "Server URL",
+          "api_key": "API key"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Enter a full http:// or https:// address.",
+      "invalid_key_format": "This doesn't look like an API key. It starts with spt_ and is 61 characters long.",
+      "invalid_auth": "The server refused the key.",
+      "cannot_connect": "Could not reach the server. Check the address and the certificate.",
+      "not_speedtest": "The server answered, but not like a speedtest server. Check the address.",
+      "unknown": "Unexpected error, see the log."
+    },
+    "abort": {
+      "already_configured": "This server is already set up.",
+      "reauth_successful": "The new key works.",
+      "reconfigure_successful": "Saved.",
+      "wrong_server": "This is a different server. To switch servers, add it as a new entry."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Test interval",
+        "description": "Each test runs at full speed for about 20 seconds: roughly 2.5 GB on a 1 Gbit/s line. The server's daily traffic limit is shared by everybody who uses it, so keep the interval long and use the Run test button when you need a fresh result.",
+        "data": {
+          "interval_minutes": "Minutes between tests"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "download": { "name": "Download" },
+      "upload": { "name": "Upload" },
+      "ping": { "name": "Ping" },
+      "jitter": { "name": "Jitter" },
+      "last_test": { "name": "Last test" },
+      "data_used": { "name": "Data used" }
+    },
+    "binary_sensor": {
+      "test_available": {
+        "name": "Test available",
+        "state_attributes": {
+          "reason": { "name": "Reason" },
+          "last_skip_reason": { "name": "Last skip reason" }
+        }
+      },
+      "test_running": { "name": "Test running" }
+    },
+    "button": {
+      "run_test": { "name": "Run test" }
+    }
+  },
+  "exceptions": {
+    "already_running": {
+      "message": "A speed test is already running."
+    },
+    "not_available": {
+      "message": "The server doesn't accept a test right now ({reason})."
+    },
+    "auth_failed": {
+      "message": "The server refused the API key."
+    },
+    "cannot_connect": {
+      "message": "Could not reach the speedtest server ({error})."
+    }
+  }
+}
