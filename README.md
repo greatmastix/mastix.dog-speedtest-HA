@@ -55,10 +55,15 @@ You can also start a test from an automation with the `button.press` action on t
 
 ## Limits
 
-- On lines above roughly 1 Gbit/s, the Home Assistant machine's CPU is probably the limit, not the line. While a
-  fast test runs, Home Assistant itself can feel slow for those 20 seconds.
+- The transfers run in separate worker processes, one per CPU core (up to the 5 parallel streams), using Home
+  Assistant's own Python. One Python process can only use one core, and on a weak machine one core can't
+  decrypt 1 Gbit/s of HTTPS. If the workers can't be started, the test runs inside Home Assistant instead and
+  logs a warning; on a slow CPU it then may not reach full speed.
+- On lines above roughly 1 Gbit/s, the Home Assistant machine's CPU can still be the limit, especially on ARM
+  boards without AES hardware (e.g. Raspberry Pi 4). The Ookla CLI isn't a fair comparison there: it is native
+  code and its test traffic is not encrypted.
 - The server speaks HTTP/1.1, so each of the 5 parallel transfers uses its own connection. Test traffic uses its
-  own connection pool, separate from the rest of Home Assistant.
+  own connections, separate from the rest of Home Assistant.
 
 ## Troubleshooting
 

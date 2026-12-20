@@ -1,59 +1,76 @@
 """Client for the self-hosted speedtest API v1.
 
 Only depends on aiohttp, so it can be tested without Home Assistant. The server only sends and receives
-data; all timing happens here.
+data; all timing happens here. The transfers themselves run in worker processes (see transfer.py), so
+the test can use every core and Home Assistant's event loop stays free.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass
 import itertools
+import json
+import logging
 import os
+from pathlib import Path
 import re
 import statistics
+import sys
 import time
 from typing import Any
 
 import aiohttp
 from yarl import URL
 
+from .transfer import (
+    SpeedtestApiError,
+    SpeedtestAuthError,
+    SpeedtestConnectionError,
+    SpeedtestError,
+    SpeedtestUnavailable,
+    check_response,
+    create_transfer_session,
+    run_streams,
+)
+
+__all__ = [
+    "KEY_PATTERN",
+    "Measurement",
+    "ServerInfo",
+    "SpeedtestApiError",
+    "SpeedtestAuthError",
+    "SpeedtestClient",
+    "SpeedtestConnectionError",
+    "SpeedtestError",
+    "SpeedtestUnavailable",
+    "create_transfer_session",
+    "normalize_url",
+]
+
+_LOGGER = logging.getLogger(__package__)
+
 KEY_PATTERN = re.compile(r"^spt_[0-9a-f]{12}_[A-Za-z0-9_-]{43}$")
 
-# Random, so nothing on the way can compress it.
-CHUNK = os.urandom(256 * 1024)
-
-# For /info and /ping. Transfers use TRANSFER_TIMEOUT: no total limit, the test cancels them itself.
+# For /info and /ping.
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
-TRANSFER_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=15)
+
+TRANSFER_SCRIPT = str(Path(__file__).with_name("transfer.py"))
+# Starting Python and importing aiohttp can take a few seconds on a slow machine.
+WORKER_START_TIMEOUT = 30
 
 # Errors that mean the connection broke (a stream going live cuts connections without an error body).
 _CONNECTION_ERRORS = (aiohttp.ClientError, TimeoutError, OSError)
 
 
-class SpeedtestError(Exception):
-    """Base error. `reason` is the server's error code or a short local one."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+class _WorkerStartError(Exception):
+    """The worker processes could not be started: fall back to transfers in this process."""
 
 
-class SpeedtestAuthError(SpeedtestError):
-    """The key is missing, wrong or deleted (401)."""
-
-
-class SpeedtestUnavailable(SpeedtestError):
-    """No test possible right now: live, live-unknown, busy, daily-limit, or a test that was cut off."""
-
-
-class SpeedtestConnectionError(SpeedtestError):
-    """The server could not be reached."""
-
-
-class SpeedtestApiError(SpeedtestError):
-    """The server answered something unexpected: a bug in the client or not a speedtest server."""
+class _TransferInterrupted(ConnectionError):
+    """A worker lost its connection, or died."""
 
 
 def normalize_url(url: str) -> str:
@@ -66,6 +83,20 @@ def normalize_url(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.host:
         raise ValueError(url)
     return url
+
+
+def default_processes(streams: int) -> int:
+    """One worker per usable core, but not more than there are streams."""
+    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    return max(1, min(streams, cpus))
+
+
+def _default_cafile() -> str | None:
+    try:
+        import certifi  # optional; Home Assistant ships it and trusts its bundle
+    except ImportError:
+        return None
+    return certifi.where()
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,50 +142,37 @@ class Measurement:
     bytes_used: int
 
 
-async def _check(resp: aiohttp.ClientResponse) -> None:
-    if resp.status < 400:
-        return
-    try:
-        reason = str((await resp.json(content_type=None))["error"])
-    except Exception:  # noqa: BLE001 - any body that isn't {"error": ...}
-        reason = f"http-{resp.status}"
-    if resp.status == 401:
-        raise SpeedtestAuthError(reason)
-    if resp.status == 503:
-        raise SpeedtestUnavailable(reason)
-    raise SpeedtestApiError(reason)
+async def _timed(
+    tasks: list[asyncio.Task[Any]], total: Callable[[], int], seconds: float, warmup: float
+) -> float:
+    """Waits `seconds` while `tasks` run; returns Mbit/s after the warm-up. A task that ends has failed."""
+
+    async def wait(sec: float) -> None:
+        done, _ = await asyncio.wait(tasks, timeout=sec, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            task.result()  # raises its error
+            raise _TransferInterrupted("transfer ended early")
+
+    await wait(warmup)
+    t0, b0 = time.monotonic(), total()
+    await wait(seconds - warmup)
+    return (total() - b0) * 8 / 1e6 / (time.monotonic() - t0)
 
 
-async def _transfer(
-    worker: Callable[[Callable[[int], None]], Awaitable[None]],
-    streams: int,
-    seconds: float,
-    warmup: float,
-) -> tuple[float, int]:
-    """Runs `streams` workers for `seconds`; returns (Mbit/s after the warm-up, bytes moved in total)."""
-    total = 0
+def _worker_error(message: str) -> Exception:
+    kind, _, reason = message.partition(" ")
+    if kind == "auth":
+        return SpeedtestAuthError(reason)
+    if kind == "unavailable":
+        return SpeedtestUnavailable(reason)
+    if kind == "api":
+        return SpeedtestApiError(reason)
+    return _TransferInterrupted(reason or kind)
 
-    def add(n: int) -> None:
-        nonlocal total
-        total += n
 
-    tasks = [asyncio.create_task(worker(add)) for _ in range(streams)]
-    try:
-
-        async def wait(sec: float) -> None:
-            done, _ = await asyncio.wait(tasks, timeout=sec, return_when=asyncio.FIRST_EXCEPTION)
-            for task in done:
-                task.result()  # workers loop forever, so a finished one has failed: raise it
-
-        await wait(warmup)
-        t0, b0 = time.monotonic(), total
-        await wait(seconds - warmup)
-        mbit = (total - b0) * 8 / 1e6 / (time.monotonic() - t0)
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-    return mbit, total
+async def _stop(task: asyncio.Task[Any]) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 class SpeedtestClient:
@@ -171,7 +189,7 @@ class SpeedtestClient:
             async with self._session.get(
                 self._api + "/info", headers=self._headers, timeout=REQUEST_TIMEOUT
             ) as resp:
-                await _check(resp)
+                await check_response(resp)
                 data = await resp.json(content_type=None)
         except SpeedtestError:
             raise
@@ -181,63 +199,64 @@ class SpeedtestClient:
             raise SpeedtestConnectionError(type(err).__name__) from err
         return ServerInfo.from_json(data)
 
-    async def measure(self, info: ServerInfo, session: aiohttp.ClientSession) -> Measurement:
+    async def measure(
+        self,
+        info: ServerInfo,
+        session: aiohttp.ClientSession,
+        *,
+        processes: int | None = None,
+        cafile: str | None = None,
+    ) -> Measurement:
         """Runs a full test with the settings `info` recommends.
 
-        `session` carries the test traffic; give it its own connector so the test doesn't share
-        connections with anything else, and close it afterwards.
+        `session` carries the pings (and the transfers, if worker processes can't be used); give it its own
+        connector and close it afterwards. `processes`: number of worker processes for the transfers,
+        default one per core; 0 runs them in this process. `cafile`: CA bundle for the workers, default
+        certifi's like Home Assistant.
         """
+        if processes is None:
+            processes = default_processes(info.streams)
+        if cafile is None:
+            cafile = _default_cafile()
         try:
-            return await self._measure(info, session)
+            return await self._measure(info, session, processes, cafile)
         except _CONNECTION_ERRORS as err:
             # A stream that starts mid-test cuts the connections without an error body, and a refused
             # upload can look like a broken connection too: ask /info what happened.
             after = await self.info()  # raises SpeedtestConnectionError if the server is really gone
             raise SpeedtestUnavailable(after.reason or "interrupted") from err
 
-    async def _measure(self, info: ServerInfo, session: aiohttp.ClientSession) -> Measurement:
+    async def _measure(
+        self, info: ServerInfo, session: aiohttp.ClientSession, processes: int, cafile: str | None
+    ) -> Measurement:
         api, headers = self._api, self._headers
 
         async def ping() -> float:
             t0 = time.perf_counter()
             async with session.get(api + "/ping", headers=headers, timeout=REQUEST_TIMEOUT) as resp:
-                await _check(resp)
+                await check_response(resp)
                 await resp.read()
             return (time.perf_counter() - t0) * 1000
 
         await ping()  # opens the connection, not counted
         pings = [await ping() for _ in range(max(2, info.pings))]
 
-        async def down(add: Callable[[int], None]) -> None:
-            while True:
-                async with session.get(
-                    api + "/download", headers=headers, timeout=TRANSFER_TIMEOUT
-                ) as resp:
-                    await _check(resp)
-                    async for part in resp.content.iter_any():
-                        add(len(part))
+        async def transfer(direction: str) -> tuple[float, int]:
+            nonlocal processes
+            if processes > 0:
+                try:
+                    return await self._transfer_in_processes(direction, info, processes, cafile)
+                except _WorkerStartError as err:
+                    _LOGGER.warning(
+                        "Could not start worker processes (%s); measuring in Home Assistant's own "
+                        "process, which may not reach full speed on a slow CPU",
+                        err,
+                    )
+                    processes = 0
+            return await self._transfer_in_process(direction, info, session)
 
-        chunks = max(1, info.request_bytes // len(CHUNK))
-        chunk = CHUNK if info.request_bytes >= len(CHUNK) else CHUNK[: info.request_bytes]
-
-        async def up(add: Callable[[int], None]) -> None:
-            async def body() -> AsyncIterator[bytes]:
-                for _ in range(chunks):
-                    yield chunk
-                    # Counted once aiohttp asks for the next chunk, i.e. this one is in the socket buffer.
-                    # Buffers are full after the warm-up, so this matches what goes over the wire.
-                    add(len(chunk))
-
-            while True:
-                async with session.post(
-                    api + "/upload", headers=headers, data=body(), timeout=TRANSFER_TIMEOUT
-                ) as resp:
-                    await _check(resp)
-                    await resp.read()
-
-        args = info.streams, info.seconds, info.warmup_seconds
-        down_mbit, down_bytes = await _transfer(down, *args)
-        up_mbit, up_bytes = await _transfer(up, *args)
+        down_mbit, down_bytes = await transfer("download")
+        up_mbit, up_bytes = await transfer("upload")
         return Measurement(
             ping_ms=round(statistics.median(pings), 1),
             jitter_ms=round(statistics.mean(abs(a - b) for a, b in itertools.pairwise(pings)), 1),
@@ -246,7 +265,94 @@ class SpeedtestClient:
             bytes_used=down_bytes + up_bytes,
         )
 
+    async def _transfer_in_process(
+        self, direction: str, info: ServerInfo, session: aiohttp.ClientSession
+    ) -> tuple[float, int]:
+        total = 0
 
-def create_transfer_session(ssl_context: Any) -> aiohttp.ClientSession:
-    """A session with its own connection pool, for the test traffic only."""
-    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ssl_context))
+        def add(n: int) -> None:
+            nonlocal total
+            total += n
+
+        task = asyncio.create_task(
+            run_streams(session, self._api, self._headers, direction, info.request_bytes, info.streams, add)
+        )
+        try:
+            mbit = await _timed([task], lambda: total, info.seconds, info.warmup_seconds)
+        finally:
+            await _stop(task)
+        return mbit, total
+
+    async def _transfer_in_processes(
+        self, direction: str, info: ServerInfo, processes: int, cafile: str | None
+    ) -> tuple[float, int]:
+        procs: list[asyncio.subprocess.Process] = []
+        readers: list[asyncio.Task[None]] = []
+        try:
+            await self._start_workers(procs, processes)
+            totals = [0] * len(procs)
+            for i, proc in enumerate(procs):
+                streams = info.streams // len(procs) + (i < info.streams % len(procs))
+                settings = {
+                    "api": self._api,
+                    # Through the pipe, not the command line, so the key never shows up in `ps`.
+                    "authorization": self._headers["Authorization"],
+                    "direction": direction,
+                    "request_bytes": info.request_bytes,
+                    "streams": streams,
+                    "cafile": cafile,
+                    "max_seconds": info.seconds + 30,
+                }
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(settings).encode() + b"\n")
+                await proc.stdin.drain()
+
+            async def read(i: int, proc: asyncio.subprocess.Process) -> None:
+                assert proc.stdout is not None
+                while line := await proc.stdout.readline():
+                    kind, _, rest = line.decode().strip().partition(" ")
+                    if kind == "b":
+                        totals[i] = int(rest)
+                    elif kind == "e":
+                        raise _worker_error(rest)
+                raise _TransferInterrupted("worker exited")
+
+            readers = [asyncio.create_task(read(i, proc)) for i, proc in enumerate(procs)]
+            mbit = await _timed(readers, lambda: sum(totals), info.seconds, info.warmup_seconds)
+            return mbit, sum(totals)
+        finally:
+            for proc in procs:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+            await asyncio.gather(*(_stop(r) for r in readers))
+            await asyncio.gather(*(proc.wait() for proc in procs))
+
+    async def _start_workers(self, procs: list[asyncio.subprocess.Process], count: int) -> None:
+        """Starts `count` workers into `procs` and waits until each says "ready"."""
+        try:
+            for _ in range(count):
+                procs.append(
+                    await asyncio.create_subprocess_exec(
+                        # -P: don't put this directory on sys.path; its modules aren't meant for the worker.
+                        sys.executable, "-P", TRANSFER_SCRIPT,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                )
+        except OSError as err:
+            raise _WorkerStartError(f"{type(err).__name__}: {err}") from err
+        try:
+            async with asyncio.timeout(WORKER_START_TIMEOUT):
+                for proc in procs:
+                    assert proc.stdout is not None
+                    if (await proc.stdout.readline()).strip() == b"ready":
+                        continue
+                    await proc.wait()
+                    assert proc.stderr is not None
+                    output = (await proc.stderr.read()).decode(errors="replace").strip()
+                    raise _WorkerStartError(output.splitlines()[-1] if output else "worker exited")
+        except TimeoutError as err:
+            raise _WorkerStartError("workers did not start in time") from err
+
